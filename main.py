@@ -458,5 +458,237 @@ def eliminar_perfil(id):
         return jsonify({"error": "Error interno del servidor"}), 500
 
 
+
+# ─────────────────────────────────────────────────────────────────────────────
+# AÑADIR estos endpoints al archivo app.py existente
+# Pégalos antes del bloque  if __name__ == '__main__':
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+# ─── REGISTRO DE CLIENTE ─────────────────────────────────────────────────────
+# Llamado justo después de supabase.auth.signUp() desde el frontend.
+# Recibe el user_id del nuevo auth.user y crea:
+#   1. Fila en perfiles  (rol = 'Cliente')
+#   2. Fila en clientes  (con user_id vinculado)
+# No requiere admin — el propio usuario recién creado llama a este endpoint
+# con su token inmediatamente después del signUp.
+
+@app.route('/api/auth/registro-cliente', methods=['POST'])
+@requiere_auth          # el token del nuevo usuario ya es válido tras signUp
+def registro_cliente():
+    try:
+        datos = request.json or {}
+
+        nombre_contacto = str(datos.get('nombre_contacto', '')).strip()
+        empresa         = str(datos.get('empresa', '')).strip()
+        email           = str(datos.get('email', '')).strip()
+        telefono        = str(datos.get('telefono', '')).strip()
+
+        if not nombre_contacto or not empresa or not email:
+            return jsonify({"error": "nombre_contacto, empresa y email son requeridos"}), 400
+
+        user_id = request.user_id  # viene del decorator @requiere_auth
+
+        # 1. Crear / actualizar perfil con rol Cliente
+        perfil_existente = supabase.table('perfiles') \
+            .select('id, rol') \
+            .eq('id', user_id) \
+            .execute()
+
+        if perfil_existente.data:
+            # Ya existe (Supabase puede haberlo creado via trigger) — actualizar rol
+            supabase.table('perfiles').update({
+                'nombre': nombre_contacto,
+                'email':  email,
+                'rol':    'Cliente',
+                'estado': 'Activo',
+            }).eq('id', user_id).execute()
+        else:
+            supabase.table('perfiles').insert({
+                'id':     user_id,
+                'nombre': nombre_contacto,
+                'email':  email,
+                'rol':    'Cliente',
+                'estado': 'Activo',
+            }).execute()
+
+        # 2. Verificar que no exista ya una fila en clientes para este user_id
+        cliente_existente = supabase.table('clientes') \
+            .select('id') \
+            .eq('user_id', user_id) \
+            .execute()
+
+        if cliente_existente.data:
+            # Ya tiene fila — solo devolvemos ok
+            return jsonify({
+                "status": "ok",
+                "message": "Cliente ya registrado",
+                "cliente_id": cliente_existente.data[0]['id']
+            }), 200
+
+        # 3. Crear fila en clientes vinculada al user_id
+        nueva_fila = {
+            'nombre_contacto': nombre_contacto,
+            'empresa':         empresa,
+            'email':           email,
+            'user_id':         user_id,
+            'estado':          'Activo',
+        }
+        if telefono:
+            nueva_fila['telefono'] = telefono
+
+        res = supabase.table('clientes').insert(nueva_fila).execute()
+
+        return jsonify({
+            "status": "ok",
+            "message": "Cliente registrado correctamente",
+            "cliente": res.data[0] if res.data else {}
+        }), 201
+
+    except Exception as e:
+        logger.error(f"registro_cliente user={getattr(request, 'user_id', '?')}: {e}")
+        return jsonify({"error": "Error interno del servidor"}), 500
+
+
+# ─── DATOS DEL CLIENTE AUTENTICADO ───────────────────────────────────────────
+# ClienteDashboard llama a este endpoint para saber a qué fila de 'clientes'
+# pertenece el usuario logueado, sin necesitar saber su cliente_id de antemano.
+
+@app.route('/api/clientes/me', methods=['GET'])
+@requiere_auth
+def get_mi_cliente():
+    try:
+        res = supabase.table('clientes') \
+            .select('*') \
+            .eq('user_id', request.user_id) \
+            .single() \
+            .execute()
+
+        if not res.data:
+            return jsonify({"error": "No se encontró un cliente asociado a esta cuenta"}), 404
+
+        return jsonify(res.data), 200
+
+    except Exception as e:
+        logger.error(f"get_mi_cliente user={request.user_id}: {e}")
+        return jsonify({"error": "Error interno del servidor"}), 500
+
+
+# ─── PROYECTOS DEL CLIENTE AUTENTICADO ───────────────────────────────────────
+# Devuelve todos los proyectos cuyo cliente_id corresponde al cliente
+# vinculado al usuario autenticado, incluyendo sus tareas con perfiles.
+
+@app.route('/api/proyectos/mis-proyectos', methods=['GET'])
+@requiere_auth
+def get_mis_proyectos():
+    try:
+        # 1. Obtener el cliente_id del usuario autenticado
+        cliente_res = supabase.table('clientes') \
+            .select('id') \
+            .eq('user_id', request.user_id) \
+            .single() \
+            .execute()
+
+        if not cliente_res.data:
+            return jsonify({"error": "No se encontró un cliente asociado a esta cuenta"}), 404
+
+        cliente_id = cliente_res.data['id']
+
+        # 2. Obtener proyectos de ese cliente
+        proyectos_res = supabase.table('proyectos') \
+            .select('*') \
+            .eq('cliente_id', cliente_id) \
+            .order('fecha_inicio', desc=True) \
+            .execute()
+
+        proyectos = proyectos_res.data or []
+
+        if not proyectos:
+            return jsonify([]), 200
+
+        # 3. Para cada proyecto, obtener sus tareas con perfil del responsable
+        proyecto_ids = [p['id'] for p in proyectos]
+
+        tareas_res = supabase.table('tareas') \
+            .select('*, perfiles(nombre, email), proyectos(nombre_proyecto, clientes(empresa))') \
+            .in_('proyecto_id', proyecto_ids) \
+            .execute()
+
+        tareas_por_proyecto = {}
+        for t in (tareas_res.data or []):
+            pid = t['proyecto_id']
+            tareas_por_proyecto.setdefault(pid, []).append(t)
+
+        # 4. Combinar
+        for p in proyectos:
+            p['_tareas'] = tareas_por_proyecto.get(p['id'], [])
+
+        return jsonify(proyectos), 200
+
+    except Exception as e:
+        logger.error(f"get_mis_proyectos user={request.user_id}: {e}")
+        return jsonify({"error": "Error interno del servidor"}), 500
+
+
+# ─── VINCULAR CLIENTE EXISTENTE (uso único para migración) ───────────────────
+# Solo admin. Permite asociar un user_id a una fila de clientes que ya existía
+# antes de añadir la columna user_id (clientes "ficticios" previos).
+# Ejemplo de llamada:
+#   PUT /api/clientes/123/vincular-usuario
+#   Body: { "user_id": "uuid-del-auth-user" }
+
+@app.route('/api/clientes/<int:cliente_id>/vincular-usuario', methods=['PUT'])
+@requiere_admin
+def vincular_usuario_cliente(cliente_id):
+    try:
+        datos   = request.json or {}
+        user_id = str(datos.get('user_id', '')).strip()
+
+        if not user_id:
+            return jsonify({"error": "user_id es requerido"}), 400
+
+        # Verificar que el cliente existe
+        cliente = supabase.table('clientes') \
+            .select('id, empresa') \
+            .eq('id', cliente_id) \
+            .single() \
+            .execute()
+
+        if not cliente.data:
+            return jsonify({"error": "Cliente no encontrado"}), 404
+
+        # Verificar que ese user_id no esté ya vinculado a otro cliente
+        conflicto = supabase.table('clientes') \
+            .select('id') \
+            .eq('user_id', user_id) \
+            .execute()
+
+        if conflicto.data and conflicto.data[0]['id'] != cliente_id:
+            return jsonify({"error": "Ese user_id ya está vinculado a otro cliente"}), 409
+
+        # Actualizar también el perfil del usuario a rol Cliente
+        supabase.table('perfiles') \
+            .update({'rol': 'Cliente'}) \
+            .eq('id', user_id) \
+            .execute()
+
+        # Vincular
+        res = supabase.table('clientes') \
+            .update({'user_id': user_id}) \
+            .eq('id', cliente_id) \
+            .execute()
+
+        return jsonify({
+            "status": "ok",
+            "message": f"Usuario vinculado al cliente '{cliente.data['empresa']}' correctamente",
+            "data": res.data
+        }), 200
+
+    except Exception as e:
+        logger.error(f"vincular_usuario_cliente {cliente_id}: {e}")
+        return jsonify({"error": "Error interno del servidor"}), 500
+
+
+
 if __name__ == '__main__':
     app.run(debug=False, port=5000)
